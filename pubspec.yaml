@@ -1,7 +1,7 @@
 name: markov_turing_studio
 description: Offline compiler of normal Markov algorithms to single-tape Turing machines.
 publish_to: none
-version: 1.5.0+6
+version: 1.5.1+7
 environment:
   sdk: '>=3.14.0 <4.0.0'
   flutter: '>=3.50.0'

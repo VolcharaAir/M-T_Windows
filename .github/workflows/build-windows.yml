@@ -25,12 +25,15 @@ jobs:
       - name: Install dependencies
         run: flutter pub get
 
+      - name: Verify compiler
+        run: flutter test test/core_test.dart test/optimization_test.dart
+
       - name: Build Windows application
         run: flutter build windows --release
 
       - name: Upload Windows application
         uses: actions/upload-artifact@v4
         with:
-          name: M-T-v1.5-Windows-x64
+          name: M-T-v1.5.1-Windows-x64
           path: build/windows/x64/runner/Release/
           if-no-files-found: error

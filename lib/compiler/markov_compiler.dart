@@ -8,7 +8,9 @@ import 'machine_optimizer.dart';
 class MarkovToTuringCompiler {
   TuringMachine compile(MarkovProgram program) {
     final fast = _singleSymbol(program);
-    return MachineOptimizer().optimize(fast ?? compileUniversal(program));
+    return MachineOptimizer().optimize(
+      fast ?? _compile(program, compact: true),
+    );
   }
 
   TuringMachine? _singleSymbol(MarkovProgram program) {
@@ -43,7 +45,10 @@ class MarkovToTuringCompiler {
   }
 
   /// Reference path, also used to regression-test safe optimizations.
-  TuringMachine compileUniversal(MarkovProgram program) {
+  TuringMachine compileUniversal(MarkovProgram program) =>
+      _compile(program, compact: false);
+
+  TuringMachine _compile(MarkovProgram program, {required bool compact}) {
     final b = TuringMachineBuilder();
     final a = program.alphabet;
     const l = TapeSymbol.left, r = TapeSymbol.blank, blank = TapeSymbol.blank;
@@ -64,6 +69,19 @@ class MarkovToTuringCompiler {
 
     for (var index = 0; index < program.rules.length; index++) {
       final rule = program.rules[index];
+      if (compact && (rule.left.length - rule.right.length).abs() <= 1) {
+        _compactRule(
+          b,
+          a,
+          rule,
+          entries[index],
+          first,
+          index + 1 < entries.length ? entries[index + 1] : done,
+          index + 1 == entries.length,
+          terminal,
+        );
+        continue;
+      }
       int state(String phase, String text) => b.state(phase, text, rule.id);
       final rewind = state('Возврат', 'Вернуться к маркеру начала σ');
       for (final s in a) {
@@ -273,5 +291,170 @@ class MarkovToTuringCompiler {
       }
     }
     return b.build(program.inputAlphabet, a, start, {done, terminal});
+  }
+
+  /// A local rewrite for |RHS|-|LHS| in {-1, 0, 1}. No technical
+  /// markers: equal-length substitutions overwrite the match; otherwise
+  /// overwrite the common length and shift the suffix exactly once.
+  /// At entry the head is on the first word cell (possibly blank).
+  void _compactRule(
+    TuringMachineBuilder b,
+    List<int> a,
+    Rule rule,
+    int entry,
+    int first,
+    int next,
+    bool lastRule,
+    int terminal,
+  ) {
+    const l = TapeSymbol.left, blank = TapeSymbol.blank;
+    const L = Direction.left, R = Direction.right, S = Direction.stay;
+    final m = rule.left.length, n = rule.right.length;
+    int state(String phase, String text) => b.state(phase, text, rule.id);
+
+    // On success always restart from the first rule, unless terminal.
+    // Blank is allowed here because deletion ends at the new right boundary.
+    final success = rule.terminal
+        ? terminal
+        : state('Возврат', 'Вернуться к началу после подстановки');
+    final finishMove = rule.terminal ? S : L;
+    if (!rule.terminal) {
+      for (final s in [...a, blank]) {
+        b.add(success, s, success, s, L);
+      }
+      b.add(success, l, first, l, R);
+    }
+
+    if (m == 0 && n == 0) {
+      for (final s in [...a, blank]) {
+        b.add(entry, s, rule.terminal ? terminal : first, s, S);
+      }
+      return;
+    }
+
+    // The following transition is emitted only after the complete leftmost
+    // match has been found. For an empty pattern the match is at offset zero.
+    late final void Function(int, int) found;
+    if (m == n) {
+      // Write the last symbol on the successful search transition itself,
+      // then walk left through the remaining, already verified match.
+      var continuation = success;
+      for (var k = 0; k < m - 1; k++) {
+        final q = state('Подстановка', 'Перезаписать символ ${k + 1}');
+        b.add(
+          q, rule.left[k], continuation, rule.right[k], k == 0 ? finishMove : L,
+        );
+        continuation = q;
+      }
+      final target = continuation;
+      found = (q, s) =>
+          b.add(q, s, target, rule.right.last, m == 1 ? finishMove : L);
+    } else {
+      late final int shift;
+      if (n > m) {
+        // Insert one extra RHS symbol; carry the displaced symbol in finite
+        // control until the first blank. The prefix is already overwritten.
+        final carries = {
+          for (final s in a)
+            s: state('Сдвиг вправо', 'Перенести ${TapeSymbol.label(s)}'),
+        };
+        for (final c in carries.entries) {
+          for (final s in a) {
+            b.add(c.value, s, carries[s]!, c.key, R);
+          }
+          b.add(c.value, blank, success, c.key, finishMove);
+        }
+        shift = carries[rule.right.last]!;
+      } else {
+        // Delete the last matched symbol. A single blank hole moves right;
+        // the first original blank ends the shift. No suffix symbol is lost.
+        shift = state('Удаление', 'Освободить последнюю ячейку образца');
+        final read = state('Сдвиг влево', 'Прочитать символ хвоста');
+        final advance = state('Сдвиг влево', 'Перейти через пустую ячейку');
+        b.add(shift, rule.left.last, read, blank, R);
+        for (final s in a) {
+          final write = state('Сдвиг влево', 'Перенести ${TapeSymbol.label(s)}');
+          b.add(read, s, write, blank, L);
+          b.add(write, blank, advance, s, R);
+        }
+        b.add(advance, blank, read, blank, R);
+        b.add(read, blank, success, blank, finishMove);
+      }
+      // After a complete match, return to its first cell without modifying
+      // the tape. Then overwrite the common prefix left-to-right.
+      var overwrite = shift;
+      final common = m < n ? m : n;
+      for (var k = common - 1; k >= 0; k--) {
+        final q = state('Подстановка', 'Перезаписать символ ${k + 1}');
+        b.add(q, rule.left[k], overwrite, rule.right[k], R);
+        overwrite = q;
+      }
+      var back = overwrite;
+      for (var k = 1; k < m - 1; k++) {
+        final q = state('Совпадение', 'Вернуться к началу образца');
+        b.add(q, rule.left[k], back, rule.left[k], L);
+        back = q;
+      }
+      final target = back;
+      if (m <= 1) {
+        // The head is already at the start; fuse the first rewrite/delete
+        // transition into the successful search transition when possible.
+        found = (q, s) {
+          final t = b.transitions[(target, s)]!;
+          b.add(q, s, t.to, t.write, t.move);
+        };
+      } else {
+        found = (q, s) => b.add(q, s, target, s, L);
+      }
+    }
+
+    if (m == 0) {
+      for (final s in [...a, blank]) {
+        found(entry, s);
+      }
+      return;
+    }
+
+    // KMP is constructed at compile time. Search runs left to right and
+    // accepts the first complete occurrence; it never consults another rule
+    // before exhausting this one's search.
+    final search = [
+      entry,
+      for (var k = 1; k < m; k++)
+        state('Поиск', 'Совпало $k из $m символов образца'),
+    ];
+    final failure = lastRule
+        ? next
+        : state('Выбор правила', 'Образец не найден; перейти к следующему');
+    if (!lastRule) {
+      for (final s in a) {
+        b.add(failure, s, failure, s, L);
+      }
+      b.add(failure, l, next, l, R);
+    }
+    final prefix = List<int>.filled(m, 0);
+    for (var i = 1; i < m; i++) {
+      var j = prefix[i - 1];
+      while (j > 0 && rule.left[i] != rule.left[j]) {
+        j = prefix[j - 1];
+      }
+      if (rule.left[i] == rule.left[j]) j++;
+      prefix[i] = j;
+    }
+    for (var k = 0; k < m; k++) {
+      b.add(search[k], blank, failure, blank, lastRule ? S : L);
+      for (final s in a) {
+        var matched = k;
+        while (matched > 0 && rule.left[matched] != s) {
+          matched = prefix[matched - 1];
+        }
+        if (rule.left[matched] == s) matched++;
+        if (matched == m) {
+          found(search[k], s);
+        } else {
+          b.add(search[k], s, search[matched], s, R);
+        }
+      }
+    }
   }
 }

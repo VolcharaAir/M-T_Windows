@@ -62,30 +62,72 @@ void main() {
       }
     });
   }
-  test('terminal, identity, deletion, multi-symbol and multiple rules use universal strategy', () {
+  test('compact substitutions reduce actual states and commands', () {
+    const limits = ExecutionLimits(
+      markovSteps: 300, turingSteps: 300000, milliseconds: 10000, history: 0,
+    );
     for (final source in [
       '1 ->. 0',
-      '1 -> 1',
+      '10 -> 01',
       '11 -> 0',
       '1 ->',
+      '1 ->. 10',
+      '01 ->. 110',
       '->. 1',
-      '1 -> 0\n0 -> 1',
+      '00 ->. 11\n11 ->. 00',
+      '1 ->. 0\n0 ->. 1',
     ]) {
-      final m = compiler.compile(parser.parse(source, '01'));
-      expect(m.transitions.length, greaterThan(4), reason: source);
+      final p = parser.parse(source, '01');
+      final old = MachineOptimizer().optimize(compiler.compileUniversal(p));
+      final m = compiler.compile(p);
+      expect(m.states.length, lessThan(old.states.length), reason: source);
+      expect(m.transitions.length, lessThan(old.transitions.length), reason: source);
+      expect(m.tapeAlphabet.any(TapeSymbol.isAnchor), false, reason: source);
+      for (final word in verifier.words(p.inputAlphabet, 5)) {
+        final result = verifier.verify(p, m, word, limits: limits);
+        expect(result.verdict, Verdict.match, reason: '$source / $word');
+        final raw = verifier.verify(p, old, word, limits: limits);
+        expect(raw.verdict, Verdict.match, reason: 'reference: $source / $word');
+        expect(result.turingWord, raw.turingWord);
+        expect(result.turingSteps, lessThanOrEqualTo(raw.turingSteps));
+        final sim = TuringMachineSimulator(m, WordTapeCodec.encode(m, word), limits: limits)..run();
+        expect(sim.detail, raw.detail.split('; ').last);
+      }
     }
-    final p = parser.parse('11 -> 0', '01');
-    expect(verifier.verify(p, compiler.compile(p), '1111').turingWord, '00');
-    for (final source in ['1 -> 1', '1 -> 0\n0 -> 1']) {
-      final p = parser.parse(source, '01'),
-          r = verifier.verify(
-            p,
-            compiler.compile(p),
-            '111',
-            limits: const ExecutionLimits(markovSteps: 30, turingSteps: 3000),
-          );
-      expect(r.verdict, Verdict.inconclusive);
-      expect(r.turingStatus, ExecutionStatus.limited);
+  });
+  test('compact paths preserve priority, leftmost match and restart', () {
+    for (final item in [
+      ('00 ->. 11\n11 ->. 00', '1100', '1111'),
+      ('00 ->. 11', '000', '110'),
+      ('0 ->. 2\n1 -> 0', '11', '21'),
+      ('010 ->. 11', '001010', '01110'),
+      ('a ->. 🐱a', 'aaa', '🐱aaa'),
+      ('->. 1', '', '1'),
+      ('->.', '101', '101'),
+      ('1 ->. ', '111', '11'),
+      ('11 -> 0\n0 ->. 111', '111', '1111'),
+    ]) {
+      final p = parser.parse(item.$1, '01a');
+      final r = verifier.verify(p, compiler.compile(p), item.$2);
+      expect(r.verdict, Verdict.match, reason: item.$1);
+      expect(r.turingWord, item.$3, reason: item.$1);
+    }
+  });
+  test('identity, cycles and growth do not become false halts', () {
+    for (final item in [
+      ('1 -> 1', '111'),
+      ('1 -> 0\n0 -> 1', '111'),
+      ('->', ''),
+      ('-> 1', ''),
+      ('1 -> 11', '1'),
+    ]) {
+      final p = parser.parse(item.$1, '01');
+      final r = verifier.verify(
+        p, compiler.compile(p), item.$2,
+        limits: const ExecutionLimits(markovSteps: 30, turingSteps: 3000, maxCells: 80),
+      );
+      expect(r.verdict, Verdict.inconclusive, reason: item.$1);
+      expect(r.turingStatus, ExecutionStatus.limited, reason: item.$1);
     }
   });
   test('rewrite in place and shift only for the length difference', () {
@@ -154,7 +196,7 @@ void main() {
       ].join('\n');
       final p = parser.parse(source, '01'),
           raw = compiler.compileUniversal(p),
-          m = compiler.compile(p);
+          m = MachineOptimizer().optimize(raw);
       expect(m.initial, 0);
       expect(m.stateName(m.initial), 'S_1');
       final work = m.states.where((q) => !m.halts.contains(q.id)).toList();
